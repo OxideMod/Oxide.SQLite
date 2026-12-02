@@ -166,6 +166,7 @@ namespace Oxide.Core.SQLite.Libraries
             while (_running || _queue.Count > 0)
             {
                 SQLiteQuery query = null;
+                List<Connection> idle = null;
                 lock (_syncroot)
                 {
                     if (_queue.Count > 0)
@@ -178,12 +179,36 @@ namespace Oxide.Core.SQLite.Libraries
                         {
                             if (connection != null && !connection.ConnectionPersistent)
                             {
-                                CloseDb(connection);
+                                if (idle == null)
+                                {
+                                    idle = new List<Connection>();
+                                }
+
+                                Forget(connection);
+                                idle.Add(connection);
                             }
                         }
 
                         _runningConnections.Clear();
                     }
+                }
+
+                if (idle != null)
+                {
+                    foreach (Connection connection in idle)
+                    {
+                        connection.Con?.Close();
+                    }
+
+                    Interface.Oxide.NextTick(() =>
+                    {
+                        foreach (Connection connection in idle)
+                        {
+                            Plugin plugin = connection.Plugin;
+                            connection.Plugin = null;
+                            Unhook(plugin);
+                        }
+                    });
                 }
                 if (query != null)
                 {
@@ -224,28 +249,32 @@ namespace Oxide.Core.SQLite.Libraries
 
             string conStr = $"Data Source={filename};Version=3;";
             Connection connection;
-            if (_connections.TryGetValue(conStr, out connection))
+            lock (_syncroot)
             {
-                if (plugin != connection.Plugin)
+                if (_connections.TryGetValue(conStr, out connection))
                 {
-                    Interface.Oxide.LogWarning("Already open connection ({0}), by plugin '{1}'...", conStr, connection.Plugin);
-                    return null;
-                }
+                    if (plugin != connection.Plugin)
+                    {
+                        Interface.Oxide.LogWarning("Already open connection ({0}), by plugin '{1}'...", conStr, connection.Plugin);
+                        return null;
+                    }
 
-                Interface.Oxide.LogWarning("Already open connection ({0}), using existing instead...", conStr);
-            }
-            else
-            {
-                connection = new Connection(conStr, persistent)
+                    Interface.Oxide.LogWarning("Already open connection ({0}), using existing instead...", conStr);
+                }
+                else
                 {
-                    Plugin = plugin,
-                    Con = new SQLiteConnection(conStr)
-                };
-                _connections[conStr] = connection;
+                    connection = new Connection(conStr, persistent)
+                    {
+                        Plugin = plugin,
+                        Con = new SQLiteConnection(conStr)
+                    };
+                    _connections[conStr] = connection;
+                }
             }
-            if (plugin != null && !_pluginRemovedFromManager.ContainsKey(plugin))
+
+            if (plugin != null)
             {
-                _pluginRemovedFromManager[plugin] = plugin.OnRemovedFromManager.Add(OnRemovedFromManager);
+                Hook(plugin);
             }
 
             return connection;
@@ -254,33 +283,40 @@ namespace Oxide.Core.SQLite.Libraries
         private void OnRemovedFromManager(Plugin sender, PluginManager manager)
         {
             List<string> toRemove = new List<string>();
-            foreach (KeyValuePair<string, Connection> connection in _connections)
+            lock (_syncroot)
             {
-                if (connection.Value.Plugin != sender)
+                foreach (KeyValuePair<string, Connection> connection in _connections)
                 {
-                    continue;
-                }
+                    if (connection.Value.Plugin != sender)
+                    {
+                        continue;
+                    }
 
-                if (connection.Value.Con?.State != ConnectionState.Closed)
+                    if (connection.Value.Con?.State != ConnectionState.Closed)
+                    {
+                        Interface.Oxide.LogWarning("Unclosed sqlite connection ({0}), by plugin '{1}', closing...", connection.Value.ConnectionString, connection.Value.Plugin?.Name ?? "null");
+                    }
+
+                    connection.Value.Con?.Close();
+                    connection.Value.Plugin = null;
+                    toRemove.Add(connection.Key);
+                }
+                foreach (string conStr in toRemove)
                 {
-                    Interface.Oxide.LogWarning("Unclosed sqlite connection ({0}), by plugin '{1}', closing...", connection.Value.ConnectionString, connection.Value.Plugin?.Name ?? "null");
+                    _connections.Remove(conStr);
                 }
-
-                connection.Value.Con?.Close();
-                connection.Value.Plugin = null;
-                toRemove.Add(connection.Key);
-            }
-            foreach (string conStr in toRemove)
-            {
-                _connections.Remove(conStr);
             }
 
             Event.Callback<Plugin, PluginManager> event_callback;
-            if (_pluginRemovedFromManager.TryGetValue(sender, out event_callback))
+            lock (_syncroot)
             {
-                event_callback.Remove();
-                _pluginRemovedFromManager.Remove(sender);
+                if (_pluginRemovedFromManager.TryGetValue(sender, out event_callback))
+                {
+                    _pluginRemovedFromManager.Remove(sender);
+                }
             }
+
+            event_callback?.Remove();
         }
 
         [LibraryFunction("CloseDb")]
@@ -291,18 +327,69 @@ namespace Oxide.Core.SQLite.Libraries
                 return;
             }
 
-            _connections.Remove(db.ConnectionString);
-            if (db.Plugin != null && _connections.Values.All(c => c.Plugin != db.Plugin))
+            lock (_syncroot)
             {
-                Event.Callback<Plugin, PluginManager> event_callback;
-                if (_pluginRemovedFromManager.TryGetValue(db.Plugin, out event_callback))
-                {
-                    event_callback.Remove();
-                    _pluginRemovedFromManager.Remove(db.Plugin);
-                }
+                Forget(db);
             }
+
+            Unhook(db.Plugin);
             db.Con?.Close();
             db.Plugin = null;
+        }
+
+        private void Forget(Connection db)
+        {
+            Connection current;
+            if (_connections.TryGetValue(db.ConnectionString, out current) && current == db)
+            {
+                _connections.Remove(db.ConnectionString);
+            }
+        }
+
+        private void Unhook(Plugin plugin)
+        {
+            if (plugin == null)
+            {
+                return;
+            }
+
+            Event.Callback<Plugin, PluginManager> event_callback = null;
+            lock (_syncroot)
+            {
+                if (_connections.Values.All(c => c.Plugin != plugin) && _pluginRemovedFromManager.TryGetValue(plugin, out event_callback))
+                {
+                    _pluginRemovedFromManager.Remove(plugin);
+                }
+                else
+                {
+                    event_callback = null;
+                }
+            }
+
+            event_callback?.Remove();
+        }
+
+        private void Hook(Plugin plugin)
+        {
+            lock (_syncroot)
+            {
+                if (_pluginRemovedFromManager.ContainsKey(plugin))
+                {
+                    return;
+                }
+            }
+
+            Event.Callback<Plugin, PluginManager> event_callback = plugin.OnRemovedFromManager.Add(OnRemovedFromManager);
+            lock (_syncroot)
+            {
+                if (!_pluginRemovedFromManager.ContainsKey(plugin))
+                {
+                    _pluginRemovedFromManager[plugin] = event_callback;
+                    return;
+                }
+            }
+
+            event_callback.Remove();
         }
 
         [LibraryFunction("NewSql")]
